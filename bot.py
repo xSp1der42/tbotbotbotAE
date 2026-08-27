@@ -185,6 +185,13 @@ def get_main_keyboard():
         InlineKeyboardButton(text="🔑 Мой ключ", callback_data="my_key"),
         InlineKeyboardButton(text="💬 Служба поддержки", callback_data="support")
     )
+    builder.row(InlineKeyboardButton(text="📄 О системе / документация", callback_data="system_docs"))
+    return builder.as_markup()
+
+def get_docs_keyboard():
+    """Клавиатура раздела «О системе / документация»."""
+    builder = InlineKeyboardBuilder()
+    builder.row(InlineKeyboardButton(text="🔙 В главное меню", callback_data="main_menu"))
     return builder.as_markup()
 
 def get_back_keyboard():
@@ -432,6 +439,72 @@ async def handle_machine_id(message: types.Message):
         "Если что-то не получится — пишите в поддержку @{0}.".format(SUPPORT_USERNAME)
     )
     await message.answer(key_text, parse_mode="HTML")
+
+# ==================== ДОКУМЕНТАЦИЯ / О СИСТЕМЕ ====================
+
+def build_system_docs_text():
+    """Развёрнутое описание системы — для платежки и всех заинтересованных."""
+    payment_state = (
+        "подключён (реальная оплата)" if PAYMENT_TOKEN
+        else "⚠️ не подключён — сейчас работает демо-режим (ключи выдаются для демонстрации)"
+    )
+    parts = [
+        "📄 <b>О системе AETHEON — техническая документация</b>\n",
+        "🤖 <b>Что это:</b> Telegram-бот по продаже лицензий на программу AETHEON "
+        "(автопоиск и авто-отклик на hh.ru). Принимает оплату, выдаёт ссылку на скачивание "
+        "архива и персональный ключ активации, привязанный к компьютеру покупателя.\n",
+
+        "🔐 <b>Схема активации (Machine ID):</b>\n"
+        "• Программа при запуске показывает «Код этого компьютера» (Machine ID, 64 символа).\n"
+        "• Ключ считается как <code>AETH-XXXX-XXXX-XXXX-XXXX</code> = "
+        "HMAC-SHA256(SECRET, MachineID)[:8 байт] → 16 hex.\n"
+        "• Тот же SECRET используется и в программе (activation.py), и в боте (bot.py) — "
+        "поэтому сгенерированный ботом ключ программа гарантированно принимает.\n"
+        "• Ключ бессрочный и привязан к ПК. При смене ПК/Windows ключ перевыпускается "
+        "админом командой <code>/key &lt;Код компьютера&gt;</code>.\n",
+
+        f"💳 <b>Оплата:</b> {payment_state}.\n"
+        "• Есть PAYMENT_TOKEN → кнопка «Купить» открывает счёт Telegram Payments (ЮKassa).\n"
+        "• Нет токена → демо-режим: бот сразу просит «Код компьютера» и выдаёт рабочий ключ.\n",
+
+        "📦 <b>Доставка продукта:</b> архив (~244 МБ) хостится на Google Диск/Яндекс.Диск, "
+        "покупатель получает ссылку на скачивание из ARCHIVE_LINK. Через Telegram файл не "
+        "передаётся (лимит Telegram — 50 МБ).\n",
+
+        "⚙️ <b>Переменные окружения:</b>\n"
+        "<code>BOT_TOKEN</code> — токен бота;\n"
+        "<code>PAYMENT_TOKEN</code> — токен кассы (необязателен);\n"
+        "<code>PRODUCT_PRICE_RUB</code> — цена;\n"
+        "<code>ARCHIVE_LINK</code> — ссылка на архив;\n"
+        "<code>SUPPORT_USERNAME</code> — @поддержки;\n"
+        "<code>ADMIN_ID</code> — user_id администратора.\n",
+
+        "⚙️ <b>Админ-команды:</b>\n"
+        "• <code>/admin</code> — статистика (пользователи, продажи, выручка).\n"
+        "• <code>/key &lt;Код компьютера&gt;</code> — выдать/перевыпустить ключ.\n"
+        "• <code>/user &lt;user_id&gt;</code> — покупки и ключи пользователя.\n",
+    ]
+    return "\n".join(parts)
+
+@router.callback_query(F.data == "system_docs")
+async def process_system_docs(callback: types.CallbackQuery):
+    """Раздел «О системе / документация» для платежной системы и всех."""
+    await callback.message.edit_text(
+        build_system_docs_text(),
+        reply_markup=get_docs_keyboard(),
+        parse_mode="HTML"
+    )
+    await callback.answer()
+
+@router.message(Command("info"))
+async def cmd_info(message: types.Message):
+    """Команда /info — показать документацию."""
+    await message.answer(build_system_docs_text(), reply_markup=get_docs_keyboard(), parse_mode="HTML")
+
+@router.message(Command("docs"))
+async def cmd_docs(message: types.Message):
+    """Команда /docs — то же, что /info."""
+    await message.answer(build_system_docs_text(), reply_markup=get_docs_keyboard(), parse_mode="HTML")
 
 # ==================== АДМИН-ПАНЕЛЬ ====================
 
