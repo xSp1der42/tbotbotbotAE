@@ -1,6 +1,8 @@
 import os
+import re
 import sqlite3
-import uuid
+import hashlib
+import hmac
 import logging
 import asyncio
 from datetime import datetime
@@ -8,7 +10,7 @@ from dotenv import load_dotenv
 
 from aiogram import Bot, Dispatcher, types, F, Router
 from aiogram.filters import CommandStart, Command
-from aiogram.types import LabeledPrice, PreCheckoutQuery, FSInputFile, InlineKeyboardButton
+from aiogram.types import LabeledPrice, PreCheckoutQuery, InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 # ==================== ЗАГРУЗКА ПЕРЕМЕННЫХ ОКРУЖЕНИЯ ====================
@@ -17,7 +19,7 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 PAYMENT_TOKEN = os.getenv("PAYMENT_TOKEN")
 PRODUCT_PRICE_RUB = int(os.getenv("PRODUCT_PRICE_RUB", 1490))
-ARCHIVE_NAME = os.getenv("ARCHIVE_NAME", "aetheon.zip")
+ARCHIVE_LINK = os.getenv("ARCHIVE_LINK", "").strip()  # прямая ссылка на скачивание архива
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "support")
 ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
 
@@ -37,6 +39,26 @@ bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 router = Router()
 
+# ==================== ГЕНЕРАЦИЯ КЛЮЧЕЙ АКТИВАЦИИ ====================
+# Логика полностью совпадает с activation.py программы AETHEON.
+# Ключ привязан к конкретному компьютеру (Machine ID), поэтому бот просит
+# у покупателя «Код этого компьютера» и по нему вычисляет подписанный ключ.
+SECRET = b"AETHEON::ACTIVATION::2026::8F3A1C"
+KEY_PREFIX = "AETH"
+MACHINE_ID_RE = re.compile(r"^[0-9A-Fa-f]{64}$")
+
+
+def make_key(uid: str) -> str:
+    """Формирует ключ активации для машины с данным ID (как в программе)."""
+    sig = hmac.new(SECRET, uid.encode("ascii"), hashlib.sha256).digest()[:8].hex().upper()
+    return f"{KEY_PREFIX}-{sig[:4]}-{sig[4:8]}-{sig[8:12]}-{sig[12:16]}"
+
+
+def is_valid_machine_id(value: str) -> bool:
+    """Проверяет, что присланный код компьютера имеет корректный формат (64 hex)."""
+    return bool(MACHINE_ID_RE.match(value or ""))
+
+
 # ==================== РАБОТА С БАЗОЙ ДАННЫХ ====================
 DB_FILE = "database.db"
 
@@ -44,7 +66,7 @@ def init_db():
     """Инициализация базы данных SQLite."""
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
-    
+
     # Таблица пользователей
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS users (
@@ -53,7 +75,7 @@ def init_db():
             registered_at TEXT
         )
     """)
-    
+
     # Таблица покупок и выданных ключей
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS purchases (
@@ -61,6 +83,7 @@ def init_db():
             user_id INTEGER,
             amount INTEGER,
             activation_key TEXT,
+            machine_id TEXT,
             purchased_at TEXT,
             FOREIGN KEY(user_id) REFERENCES users(user_id)
         )
@@ -83,17 +106,56 @@ def add_user(user_id: int, username: str):
         conn.commit()
     conn.close()
 
-def register_purchase(user_id: int, amount: int, key: str):
+def register_purchase(user_id: int, amount: int, key: str, machine_id: str = ""):
     """Регистрация успешной покупки."""
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
     purchased_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cursor.execute(
-        "INSERT INTO purchases (user_id, amount, activation_key, purchased_at) VALUES (?, ?, ?, ?)",
-        (user_id, amount, key, purchased_at)
+        "INSERT INTO purchases (user_id, amount, activation_key, machine_id, purchased_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (user_id, amount, key, machine_id, purchased_at)
     )
     conn.commit()
     conn.close()
+
+def update_activation(user_id: int, key: str, machine_id: str):
+    """Сохраняет ключ и Machine ID для последней покупки пользователя."""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute(
+        "UPDATE purchases SET activation_key = ?, machine_id = ? "
+        "WHERE id = (SELECT MAX(id) FROM purchases WHERE user_id = ?)",
+        (key, machine_id, user_id)
+    )
+    conn.commit()
+    conn.close()
+
+def get_activation(user_id: int):
+    """Возвращает ключ и Machine ID для последней покупки пользователя."""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT activation_key, machine_id FROM purchases "
+        "WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+        (user_id,)
+    )
+    row = cursor.fetchone()
+    conn.close()
+    return row  # (activation_key, machine_id) or None
+
+def get_user_purchase_rows(user_id: int):
+    """Все покупки пользователя (для повторной выдачи ключей)."""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT id, activation_key, machine_id, purchased_at FROM purchases "
+        "WHERE user_id = ? ORDER BY id DESC",
+        (user_id,)
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
 
 def get_stats():
     """Получение статистики для администратора."""
@@ -101,12 +163,12 @@ def get_stats():
     cursor = conn.cursor()
     cursor.execute("SELECT COUNT(user_id) FROM users")
     total_users = cursor.fetchone()[0]
-    
+
     cursor.execute("SELECT COUNT(id), SUM(amount) FROM purchases")
     purchases_data = cursor.fetchone()
     total_sales = purchases_data[0] or 0
     total_revenue = purchases_data[1] or 0
-    
+
     conn.close()
     return total_users, total_sales, total_revenue
 
@@ -119,7 +181,10 @@ def get_main_keyboard():
         InlineKeyboardButton(text="ℹ️ О программе", callback_data="about_product"),
         InlineKeyboardButton(text="📖 Инструкция", callback_data="manual")
     )
-    builder.row(InlineKeyboardButton(text="💬 Служба поддержки", callback_data="support"))
+    builder.row(
+        InlineKeyboardButton(text="🔑 Мой ключ", callback_data="my_key"),
+        InlineKeyboardButton(text="💬 Служба поддержки", callback_data="support")
+    )
     return builder.as_markup()
 
 def get_back_keyboard():
@@ -135,6 +200,9 @@ def get_support_keyboard():
     builder.row(InlineKeyboardButton(text="🔙 В главное меню", callback_data="main_menu"))
     return builder.as_markup()
 
+# Пользователи, которые оплатили и ждут присылки Кода компьютера
+_pending_uid: set = set()
+
 # ==================== ОБРАБОТЧИКИ (HANDLERS) ====================
 
 @router.message(CommandStart())
@@ -143,7 +211,7 @@ async def cmd_start(message: types.Message):
     user_id = message.from_user.id
     username = message.from_user.username or "Не указан"
     add_user(user_id, username)
-    
+
     welcome_text = (
         f"⚡ <b>Добро пожаловать в официальный бот AETHEON!</b>\n\n"
         f"<b>AETHEON</b> — это передовое программное обеспечение для автоматизации "
@@ -181,7 +249,7 @@ async def process_about(callback: types.CallbackQuery):
         "▫️ <i>Экономия времени:</i> Настраивается за 3 минуты и работает в фоновом режиме.\n"
         "▫️ <i>Персонализация:</i> Уникальные сопроводительные письма под группы вакансий.\n"
         "▫️ <i>Безопасность:</i> Полная имитация действий человека на сайте.\n"
-        "▫️ <i>Бессрочная лицензия:</i> Покупаете один раз — пользуетесь всегда!\n\n"
+        "▫️ <i>Лицензия на ПК:</i> Ключ привязывается к вашему компьютеру и работает бессрочно!\n\n"
         f"💵 <b>Текущая цена:</b> <code>{PRODUCT_PRICE_RUB} RUB</code>"
     )
     await callback.message.edit_text(about_text, reply_markup=get_back_keyboard(), parse_mode="HTML")
@@ -192,13 +260,16 @@ async def process_manual(callback: types.CallbackQuery):
     """Инструкция по установке и активации."""
     manual_text = (
         "📖 <b>Инструкция по покупке и запуску AETHEON:</b>\n\n"
-        "<b>1.</b> Нажмите кнопку <b>«Купить AETHEON»</b> и оплатите счет через ЮKassa.\n"
-        "<b>2.</b> Сразу после оплаты бот пришлет вам:\n"
-        "   — Уникальный 25-значный лицензионный ключ.\n"
-        "   — Архив <code>aetheon.zip</code> с файлами программы.\n"
-        "<b>3.</b> Распакуйте архив на вашем ПК с Windows / macOS.\n"
-        "<b>4.</b> Запустите программу и вставьте полученный ключ при первом старте.\n"
-        "<b>5.</b> Заполните настройки поиска и запустите процесс!"
+        "<b>1.</b> Нажмите <b>«Купить AETHEON»</b> и оплатите счёт через ЮKassa.\n"
+        "<b>2.</b> После оплаты бот пришлёт вам <b>ссылку на скачивание</b> "
+        "архива и попросит прислать <b>«Код этого компьютера»</b>.\n"
+        "<b>3.</b> Распакуйте архив на вашем ПК с Windows и запустите <code>AETHEON.exe</code>.\n"
+        "<b>4.</b> В окне программы скопируйте <b>«Код этого компьютера»</b> (Machine ID)\n"
+        "   и отправьте его боту.\n"
+        "<b>5.</b> Бот пришлёт ваш персональный <b>ключ активации</b> — вставьте его в программу "
+        "и нажмите <b>«Активировать»</b>.\n\n"
+        "💡 <i>Ключ привязан к вашему ПК: если вы сменили компьютер или переустановили Windows, "
+        "обратитесь в поддержку, мы перевыпустим ключ по новому коду компьютера.</i>"
     )
     await callback.message.edit_text(manual_text, reply_markup=get_back_keyboard(), parse_mode="HTML")
     await callback.answer()
@@ -208,12 +279,37 @@ async def process_support(callback: types.CallbackQuery):
     """Контакты техподдержки."""
     support_text = (
         "🤝 <b>Служба поддержки AETHEON</b>\n\n"
-        "Возникли вопросы до покупки или нужна помощь в настройке софта?\n"
+        "Возникли вопросы до покупки или нужна помощь в активации?\n"
         "Наша команда технической поддержки готова помочь вам!\n\n"
         f"👨‍💻 <b>Прямой контакт:</b> @{SUPPORT_USERNAME}\n"
         "⏱ <b>Время работы:</b> С 09:00 до 23:00 МСК"
     )
     await callback.message.edit_text(support_text, reply_markup=get_support_keyboard(), parse_mode="HTML")
+    await callback.answer()
+
+@router.callback_query(F.data == "my_key")
+async def process_my_key(callback: types.CallbackQuery):
+    """Показ сохранённого ключа активации покупателя."""
+    user_id = callback.from_user.id
+    row = get_activation(user_id)
+    if row and row[0]:
+        key, machine_id = row
+        text = (
+            "🔑 <b>Ваш ключ активации:</b>\n\n"
+            f"<code>{key}</code>\n"
+            f"<i>(Нажмите на код, чтобы скопировать его)</i>\n\n"
+        )
+        if machine_id:
+            text += f"🖥 <b>Ваш код компьютера:</b>\n<code>{machine_id}</code>"
+        else:
+            text += "❗ Если ключ не подходит — напишите в поддержку."
+        await callback.message.edit_text(text, reply_markup=get_back_keyboard(), parse_mode="HTML")
+    else:
+        await callback.message.edit_text(
+            "У вас пока нет активного ключа. Оформите покупку через кнопку «💎 Купить AETHEON».",
+            reply_markup=get_back_keyboard(),
+            parse_mode="HTML"
+        )
     await callback.answer()
 
 # ==================== ОПЛАТА ЧЕРЕЗ ЮКАССУ ====================
@@ -222,13 +318,13 @@ async def process_support(callback: types.CallbackQuery):
 async def process_buy(callback: types.CallbackQuery):
     """Отправка инвойса на оплату."""
     await callback.message.delete()
-    
+
     # Расчет цены в копейках для Telegram Payments (1 рубль = 100 копеек)
     prices = [LabeledPrice(label="Лицензия AETHEON (Lifetime)", amount=PRODUCT_PRICE_RUB * 100)]
-    
+
     await callback.message.answer_invoice(
         title="ПО AETHEON — hh.ru Auto-Bot",
-        description="Бессрочная лицензия + Архив с приложением + Инструкция по настройке.",
+        description="Бессрочная лицензия + Архив с приложением + Ключ активации + Инструкция.",
         provider_token=PAYMENT_TOKEN,
         currency="RUB",
         prices=prices,
@@ -244,53 +340,78 @@ async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
 
 @router.message(F.successful_payment)
 async def process_successful_payment(message: types.Message):
-    """Обработка успешной оплаты."""
-    # Генерация уникального ключа активации
-    raw_uuid = uuid.uuid4().hex.upper()
-    activation_key = f"AETH-{raw_uuid[:4]}-{raw_uuid[4:8]}-{raw_uuid[8:12]}-{raw_uuid[12:16]}"
-    
-    # Сохранение покупки в базу данных
+    """Обработка успешной оплаты: отправка архива и запрос кода компьютера."""
+    # Регистрируем покупку (ключ сгенерируем после получения Machine ID)
     register_purchase(
         user_id=message.from_user.id,
         amount=PRODUCT_PRICE_RUB,
-        key=activation_key
+        key=""
     )
-    
+
     success_text = (
         "🎉 <b>Оплата прошла успешно!</b>\n\n"
         "Благодарим вас за приобретение программы <b>AETHEON</b>.\n\n"
-        f"🔑 <b>Ваш лицензионный ключ:</b>\n"
-        f"<code>{activation_key}</code>\n"
-        "<i>(Нажмите на код выше, чтобы скопировать его)</i>\n\n"
-        "Ниже автоматически отправляется архив с программой..."
+        "✅ Ниже вы получите <b>ссылку на скачивание</b> архива с программой.\n\n"
+        "После этого пришлите мне <b>«Код этого компьютера»</b> из окна программы — "
+        "и я выдам вам персональный ключ активации."
     )
     await message.answer(success_text, parse_mode="HTML")
-    
-    # Проверка наличия и отправка архива с приложением
-    if os.path.exists(ARCHIVE_NAME):
-        try:
-            document = FSInputFile(path=ARCHIVE_NAME, filename=ARCHIVE_NAME)
-            await message.answer_document(
-                document=document,
-                caption="📦 <b>Архив с программой AETHEON</b>\n\nРаспакуйте его в любую папку и следуйте инструкции из файла Readme.",
-                parse_mode="HTML"
-            )
-        except Exception as e:
-            logger.error(f"Ошибка при отправке файла: {e}")
-            await message.answer(
-                f"❌ Произошел сбой при передаче архива.\n"
-                f"Пожалуйста, свяжитесь с поддержкой (@{SUPPORT_USERNAME}), "
-                f"передав ваш лицензионный ключ, вам отправят файл вручную.",
-                parse_mode="HTML"
-            )
+
+    # Отправка ссылки на скачивание архива
+    if ARCHIVE_LINK:
+        download_text = (
+            "📦 <b>Скачайте архив с программой AETHEON по ссылке:</b>\n\n"
+            f"{ARCHIVE_LINK}\n\n"
+            "1. Скачайте и распакуйте архив на компьютере с Windows.\n"
+            "2. Запустите <code>AETHEON.exe</code>.\n"
+            "3. Скопируйте <b>«Код этого компьютера»</b> и пришлите его мне, "
+            "чтобы получить ключ активации."
+        )
+        await message.answer(download_text, parse_mode="HTML")
     else:
-        logger.warning(f"Файл {ARCHIVE_NAME} не найден в рабочей директории бота!")
+        logger.warning(f"ARCHIVE_LINK не задан в .env!")
         await message.answer(
-            f"⚠️ <b>Файл архива подготавливается на сервере.</b>\n\n"
-            f"Пожалуйста, напишите в поддержку (@{SUPPORT_USERNAME}), "
-            f"указав ваш ключ: <code>{activation_key}</code>, вам оперативно передадут архив.",
+            f"⚠️ <b>Ссылка на скачивание подготавливается на сервере.</b>\n\n"
+            f"Мы уже получили вашу оплату. Напишите в поддержку (@{SUPPORT_USERNAME}) — "
+            f"вам оперативно передадут ссылку на архив.",
             parse_mode="HTML"
         )
+
+    # После оплаты переводим пользователя в режим ожидания кода компьютера
+    _pending_uid.add(message.from_user.id)
+
+@router.message(F.text)
+async def handle_machine_id(message: types.Message):
+    """Приём «Код компьютера» после оплаты и выдача ключа активации."""
+    user_id = message.from_user.id
+    if user_id not in _pending_uid:
+        return
+
+    code = message.text.strip()
+    if not is_valid_machine_id(code):
+        await message.answer(
+            "❌ Похоже, это не «Код этого компьютера».\n\n"
+            "Код должен состоять из <b>64 символов</b> (цифры и буквы A–F).\n"
+            "Откройте AETHEON.exe, скопируйте код из поля <b>«Код этого компьютера»</b> "
+            "и пришлите его сюда ещё раз.",
+            parse_mode="HTML"
+        )
+        return
+
+    # Генерируем ключ, привязанный к этому компьютеру
+    activation_key = make_key(code)
+    update_activation(user_id, activation_key, code)
+    _pending_uid.discard(user_id)
+
+    key_text = (
+        "✅ <b>Ваш компьютер распознан! Вот ваш ключ активации:</b>\n\n"
+        f"<code>{activation_key}</code>\n"
+        f"<i>(Нажмите на код, чтобы скопировать его)</i>\n\n"
+        "Вставьте его в программу в поле <b>«Ключ активации»</b> и нажмите <b>«Активировать»</b>.\n\n"
+        "💾 Ключ сохранён — в любой момент его можно посмотреть по кнопке <b>«🔑 Мой ключ»</b>.\n\n"
+        "Если что-то не получится — пишите в поддержку @{0}.".format(SUPPORT_USERNAME)
+    )
+    await message.answer(key_text, parse_mode="HTML")
 
 # ==================== АДМИН-ПАНЕЛЬ ====================
 
@@ -299,29 +420,79 @@ async def cmd_admin(message: types.Message):
     """Просмотр статистики администратором."""
     if message.from_user.id != ADMIN_ID:
         return
-        
+
     total_users, total_sales, total_revenue = get_stats()
-    
+
     admin_text = (
         "📊 <b>Панель администратора AETHEON</b>\n\n"
         f"👥 Всего пользователей в боте: <b>{total_users}</b>\n"
         f"🛍 Всего успешных продаж: <b>{total_sales}</b>\n"
-        f"💰 Общая выручка: <b>{total_revenue} RUB</b>"
+        f"💰 Общая выручка: <b>{total_revenue} RUB</b>\n\n"
+        "⚙️ <b>Команды:</b>\n"
+        "• <code>/key &lt;Код компьютера&gt;</code> — выдать/перевыпустить ключ\n"
+        "• <code>/user &lt;user_id&gt;</code> — показать покупки пользователя"
     )
     await message.answer(admin_text, parse_mode="HTML")
+
+@router.message(Command("key"))
+async def cmd_key(message: types.Message):
+    """Админ: выдать ключ для конкретного кода компьютера (перевыпуск)."""
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not is_valid_machine_id(parts[1].strip()):
+        await message.answer(
+            "Использование: <code>/key &lt;Код компьютера (64 символа)&gt;</code>",
+            parse_mode="HTML"
+        )
+        return
+
+    key = make_key(parts[1].strip())
+    await message.answer(
+        f"🔑 Ключ для кода <code>{parts[1].strip()}</code>:\n"
+        f"<code>{key}</code>",
+        parse_mode="HTML"
+    )
+
+@router.message(Command("user"))
+async def cmd_user(message: types.Message):
+    """Админ: показать покупки и ключи пользователя."""
+    if message.from_user.id != ADMIN_ID:
+        return
+
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        await message.answer(
+            "Использование: <code>/user &lt;user_id&gt;</code>",
+            parse_mode="HTML"
+        )
+        return
+
+    rows = get_user_purchase_rows(int(parts[1].strip()))
+    if not rows:
+        await message.answer("Покупок у этого пользователя не найдено.", parse_mode="HTML")
+        return
+
+    lines = [f"🛍 Покупки пользователя <code>{parts[1].strip()}</code>:"]
+    for rid, key, mid, dt in rows:
+        k = key or "(ключ ещё не выдан)"
+        m = mid or "(Machine ID не указан)"
+        lines.append(f"\n<code>{dt}</code>\n🔑 {k}\n🖥 {m}")
+    await message.answer("\n".join(lines), parse_mode="HTML")
 
 # ==================== ЗАПУСК БОТА ====================
 
 async def main():
     # Создаем базу данных при запуске, если она отсутствует
     init_db()
-    
+
     # Регистрируем роутер в диспетчере
     dp.include_router(router)
-    
+
     # Удаляем застрявшие обновления перед запуском
     await bot.delete_webhook(drop_pending_updates=True)
-    
+
     logger.info("Бот AETHEON успешно запущен и готов к работе.")
     await dp.start_polling(bot)
 
