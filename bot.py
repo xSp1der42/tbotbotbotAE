@@ -8,6 +8,8 @@ import asyncio
 from datetime import datetime
 from dotenv import load_dotenv
 
+from aiohttp import web
+
 from aiogram import Bot, Dispatcher, types, F, Router
 from aiogram.filters import CommandStart, Command
 from aiogram.types import LabeledPrice, PreCheckoutQuery, InlineKeyboardButton
@@ -605,6 +607,23 @@ async def main():
 
     # Удаляем застрявшие обновления перед запуском
     await bot.delete_webhook(drop_pending_updates=True)
+
+    # Поднимаем лёгкий HTTP-сервер для healthcheck.
+    # Render (Web Service) требует открытый порт при старте, иначе падает с
+    # "no open ports detected". Боту этот сервер не нужен для работы —
+    # он лишь сообщает Render, что процесс жив. Порт берём из $PORT (Render).
+    async def _handle_http(request: web.Request) -> web.Response:
+        return web.Response(text="ok", status=200)
+
+    port = int(os.getenv("PORT", "10000"))
+    app = web.Application()
+    app.router.add_get("/", _handle_http)
+    app.router.add_get("/health", _handle_http)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, host="0.0.0.0", port=port)
+    await site.start()
+    logger.info("HTTP healthcheck сервер запущен на порту %s", port)
 
     logger.info("Бот AETHEON успешно запущен и готов к работе.")
     await dp.start_polling(bot)
