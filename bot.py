@@ -17,15 +17,15 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-PAYMENT_TOKEN = os.getenv("PAYMENT_TOKEN")
+PAYMENT_TOKEN = os.getenv("PAYMENT_TOKEN", "").strip()  # необязателен: пока нет кассы — работает демо-режим
 PRODUCT_PRICE_RUB = int(os.getenv("PRODUCT_PRICE_RUB", 1490))
 ARCHIVE_LINK = os.getenv("ARCHIVE_LINK", "").strip()  # прямая ссылка на скачивание архива
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "support")
 ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
 
-# Проверка наличия обязательных переменных
-if not BOT_TOKEN or not PAYMENT_TOKEN:
-    raise ValueError("ОШИБКА: BOT_TOKEN или PAYMENT_TOKEN не найдены в файле .env!")
+# Проверка наличия обязательной переменной BOT_TOKEN
+if not BOT_TOKEN:
+    raise ValueError("ОШИБКА: BOT_TOKEN не найден. Укажите токен бота в настройках Render (Env Vars).")
 
 # Настройка логирования
 logging.basicConfig(
@@ -260,9 +260,9 @@ async def process_manual(callback: types.CallbackQuery):
     """Инструкция по установке и активации."""
     manual_text = (
         "📖 <b>Инструкция по покупке и запуску AETHEON:</b>\n\n"
-        "<b>1.</b> Нажмите <b>«Купить AETHEON»</b> и оплатите счёт через ЮKassa.\n"
-        "<b>2.</b> После оплаты бот пришлёт вам <b>ссылку на скачивание</b> "
-        "архива и попросит прислать <b>«Код этого компьютера»</b>.\n"
+        "<b>1.</b> Нажмите <b>«Купить AETHEON»</b> и оплатите счёт.\n"
+        "<b>2.</b> После оплаты (или в демо-режиме — сразу) бот попросит прислать <b>«Код этого компьютера»</b> "
+        "и выдаст <b>ссылку на скачивание</b> архива.\n"
         "<b>3.</b> Распакуйте архив на вашем ПК с Windows и запустите <code>AETHEON.exe</code>.\n"
         "<b>4.</b> В окне программы скопируйте <b>«Код этого компьютера»</b> (Machine ID)\n"
         "   и отправьте его боту.\n"
@@ -316,7 +316,27 @@ async def process_my_key(callback: types.CallbackQuery):
 
 @router.callback_query(F.data == "buy_product")
 async def process_buy(callback: types.CallbackQuery):
-    """Отправка инвойса на оплату."""
+    """Покупка: реальная оплата (если есть токен кассы) или демо-режим (без кассы)."""
+    user_id = callback.from_user.id
+
+    if not PAYMENT_TOKEN:
+        # Демо-режим: платёжная касса ещё не подключена. Покупатель присылает
+        # код компьютера, бот сразу выдаёт рабочий ключ (для демонстрации).
+        _pending_uid.add(user_id)
+        demo_text = (
+            "🧪 <b>Режим демонстрации</b>\n\n"
+            "Платёжная система (эквайеринг) сейчас подключается, поэтому кнопка "
+            "оплаты временно не активна. Но мы можем уже сейчас показать, как "
+            "выдаётся ключ активации.\n\n"
+            "1️⃣ Откройте <code>AETHEON.exe</code> на вашем Windows ПК.\n"
+            "2️⃣ Скопируйте <b>«Код этого компьютера»</b> из окна программы.\n"
+            "3️⃣ Пришлите этот код сюда — и вы сразу получите <b>рабочий ключ активации</b>.\n\n"
+            f"Если хотите оформить покупку по-настоящему — напишите в поддержку @{SUPPORT_USERNAME}."
+        )
+        await callback.message.edit_text(demo_text, parse_mode="HTML")
+        await callback.answer("Демо-режим: пришлите код компьютера")
+        return
+
     await callback.message.delete()
 
     # Расчет цены в копейках для Telegram Payments (1 рубль = 100 копеек)
