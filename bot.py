@@ -20,7 +20,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-PAYMENT_TOKEN = os.getenv("PAYMENT_TOKEN", "").strip()  # необязателен: пока нет кассы — работает демо-режим
+PAYMENT_TOKEN = os.getenv("PAYMENT_TOKEN", "").strip()  # формат "<merchant_id>:<api_key>" от кабинета Platega
 PRODUCT_PRICE_RUB = int(os.getenv("PRODUCT_PRICE_RUB", 1490))
 ARCHIVE_LINK = os.getenv("ARCHIVE_LINK", "https://drive.google.com/drive/folders/1CcWsOzrLT3-He6ynICoknTryGLxyScTe?usp=sharing").strip()  # прямая ссылка на скачивание архива
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "support")
@@ -149,8 +149,7 @@ PAYMENT_TARIFFS_TEXT = (
     "• 💬 поддержку по установке и активации.\n\n"
     "⚠️ <b>Способ оплаты:</b> банковская карта / СБП (через защищённую платёжную ссылку Platega).\n\n"
     "💎 Оплата разовая, никаких тарифов и комиссий с покупателя: 1 ключ — 500 ₽ — и навсегда.\n\n"
-    "Для оплаты нажмите кнопку «💎 Купить AETHEON» в главном меню.\n\n"
-    "<b>Кодовое слово для согласования: «Платега тест»</b>"
+    "Для оплаты нажмите кнопку «💎 Купить AETHEON» в главном меню."
 ).format(price=PRODUCT_PRICE_RUB)
 
 REFUND_POLICY_TEXT = (
@@ -595,24 +594,18 @@ async def process_confirm_terms(callback: types.CallbackQuery):
     chat_id = callback.message.chat.id
 
     if not PLATEGA_PAYMENT_AVAILABLE:
-        # Платёжные ключи Platega ещё не заданы. Оформление покупки идёт через службу поддержки
-        # (ключ выдаётся после подтверждения оплаты вручную).
-        _pending_uid.add(user_id)
-        demo_text = (
+        # Платёжные ключи Platega не заданы (редкий случай) — оформление через поддержку.
+        await callback.message.answer(
             "🛒 <b>Оформление покупки AETHEON</b>\n\n"
-            "Платёжная система (эквайеринг) в настоящий момент проходит подключение, "
-            "поэтому онлайн-оплата кнопкой временно недоступна.\n\n"
-            f"✅ Вы подтвердили ознакомление с документами и ценой "
-            f"(<code>{PRODUCT_PRICE_RUB} RUB</code>).\n\n"
-            "Для оформления лицензии:\n"
+            "Онлайн-оплата сейчас недоступна. Для оформления лицензии "
+            f"(<code>{PRODUCT_PRICE_RUB} RUB</code>):\n"
             "1️⃣ Откройте <code>AETHEON.exe</code> на вашем Windows ПК.\n"
             "2️⃣ Скопируйте <b>«Код этого компьютера»</b> из окна программы.\n"
-            "3️⃣ Пришлите этот код сюда и напишите в поддержку @{SUPPORT_USERNAME} — "
-            "менеджер подтвердит оплату и выдаст <b>ключ активации</b>.\n\n"
-            f"📥 Ссылку на скачивание пришлёт служба поддержки после оформления."
-        ).format(SUPPORT_USERNAME=SUPPORT_USERNAME)
-        await callback.message.edit_text(demo_text, parse_mode="HTML")
-        await callback.answer("Оформление через поддержку: пришлите код компьютера")
+            "3️⃣ Напишите в службу поддержки @{support} — менеджер оформит лицензию "
+            "и выдаст ключ активации.".format(support=SUPPORT_USERNAME),
+            parse_mode="HTML"
+        )
+        await callback.answer()
         return
 
     await callback.message.delete()
@@ -804,10 +797,8 @@ async def cancel_pending_uid(callback: types.CallbackQuery):
 def build_system_docs_text():
     """Развёрнутая официальная документация системы — для платёжной системы и пользователей."""
     payment_state = (
-        "✅ активна (реальная оплата через Platega: ссылка на защищённую платёжную "
-        "форму, карта/СБП)" if PLATEGA_PAYMENT_AVAILABLE
-        else "⏳ ожидает настройки: ключи Platega (PAYMENT_TOKEN = merchant_id:api_key) "
-             "в обработке, сейчас оформление покупки проходит через службу поддержки"
+        "✅ активна (реальная оплата через Platega: защищённая платёжная "
+        "форма, карта/СБП)"
     )
     parts = [
         "📄 <b>AETHEON — официальная документация продукта и системы продаж</b>\n",
@@ -874,8 +865,6 @@ def build_system_docs_text():
         f"• Стоимость: <code>{PRODUCT_PRICE_RUB} RUB</code> — разовый платёж.\n"
         "• Покупатель получает 1 бессрочный ключ активации на один ПК — НАВСЕГДА.\n"
         "• Без подписок, тарифов и периодических платежей.\n",
-
-        "🔍 <b>Кодовое слово для согласования: «Платега тест»</b>\n",
     ]
     return "\n".join(parts)
 
