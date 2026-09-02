@@ -1,76 +1,87 @@
 """Локальная симуляция флоу оплаты Platega БЕЗ реальных денег и Telegram.
 
-Проверяет логику бота: при статусе CONFIRMED платёж убирается из опроса,
-а оплатившему пользователю выдаётся доступ (архив + ожидание кода компьютера).
+Проверяет ВАЖНУЮ автоматику:
+- при статусе CONFIRMED платёж убирается из опроса и выдаётся доступ
+  (успех + ссылка на архив + перевод в режим ожидания «Кода компьютера»)
+- при CANCELED платёж убирается БЕЗ выдачи доступа
 
-Telegram и БД подменяются моками, поэтому тест безопасен: не отправляет
-сообщений, не пишет в настоящую database.db.
+Тест гоняет НАСТОЯЩИЙ poll_pending_payments (один круг), чтобы совпадать
+с боевой логикой bot.py. Сеть (check_platega_payment) и БД (register_purchase)
+подменяются моками, Telegram перехватывается — поэтому ничего не отправляется
+и не пишется в настоящую database.db.
 """
+import asyncio
 import os
 import sys
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
-# Гарантируем импорт бота из этой же папки (main() не вызывается ->
-# БД не инициализируется, опрос не запускается).
+# Гарантируем импорт бота из этой же папки. main() НЕ вызывается ->
+# БД не инициализируется, настоящий опрос не запускается, бот не стартует.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import bot as b
 
 
+async def fake_check(session, txn_id) -> dict:
+    """Фейковый статус из таблицы, без обращения к Platega."""
+    return {"status": b._fake_statuses[txn_id]}
+
+
 class PaymentFlowTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        # Подменяем bot-обёртку/Telegram и БД, чтобы ничего не ушло наружу.
+        # Telegram в боте → мок (не уходит наружу).
         b.bot.send_message = AsyncMock()
-        # register_purchase вызывается без await — мок должен быть синхронным.
-        b.register_purchase = unittest.mock.Mock()
+        # БД-запись покупки → мок (register_purchase вызывается без await).
+        b.register_purchase = Mock()
         b._pending_payments.clear()
         b._pending_uid.clear()
+        # Минимальный интервал, чтобы один круг отработал почти мгновенно.
+        self._old_interval = b.PLATEGA_POLL_INTERVAL
+        b.PLATEGA_POLL_INTERVAL = 0.05
+        # Статусы по транзакции, возвращаемые фейк-чеком.
+        b._fake_statuses = {}
 
-    async def test_confirmed_cleans_payment_and_issues_access(self):
-        txn = "test-txn-1111"
-        b._pending_payments[txn] = {
-            "user_id": 111,
-            "chat_id": 222,
-            "created_at": 0,
-        }
+    async def asyncTearDown(self):
+        b.PLATEGA_POLL_INTERVAL = self._old_interval
 
-        # Симуляция: GET /transaction/{id} вернёт CONFIRMED
-        b.check_platega_payment = AsyncMock(return_value={"status": "CONFIRMED"})
+    async def _run_one_round(self):
+        """Запускает пустой ClientSession-мок и одну итерацию poll_pending_payments."""
+        session = Mock()
+        stop = asyncio.Event()
+        task = asyncio.create_task(b.poll_pending_payments(session, stop))
+        # Даём задаче отработать хотя бы один круг опроса.
+        await asyncio.sleep(0.2)
+        stop.set()
+        await asyncio.wait_for(task, timeout=2)
 
-        # Один "круг" опроса: как в poll_pending_payments
-        info = b._pending_payments[txn]
-        status = await b.check_platega_payment(txn)
-        if status.get("status") == "CONFIRMED":
-            await b.issue_paid_access(info["chat_id"], info["user_id"])
-            b._pending_payments.pop(txn, None)
+    async def test_confirmed_issues_access(self):
+        txn = "test-confirmed-1111"
+        b._pending_payments[txn] = {"user_id": 111, "chat_id": 222, "created_at": 0}
+        b._fake_statuses[txn] = "CONFIRMED"
+        b.check_platega_payment = AsyncMock(side_effect=fake_check)
 
-        # Платёж должен быть удалён из активного опроса
+        await self._run_one_round()
+
         self.assertNotIn(txn, b._pending_payments)
-        # Доступ выдан: регистрация покупки + 2 сообщения (success + download)
+        # Доступ выдан: регистрация покупки + >=2 сообщения (success + download)
         b.register_purchase.assert_called_once()
-        self.assertTrue(b.bot.send_message.await_count >= 2)
-        # Пользователь переведён в режим ожидания кода компьютера
+        self.assertGreaterEqual(b.bot.send_message.await_count, 2)
+        # Пользователь переведён в режим ожидания «Кода компьютера»
         self.assertIn(111, b._pending_uid)
 
-    async def test_canceled_removes_payment_without_access(self):
-        txn = "test-txn-2222"
-        b._pending_payments[txn] = {
-            "user_id": 333,
-            "chat_id": 444,
-            "created_at": 0,
-        }
-        b.check_platega_payment = AsyncMock(return_value={"status": "CANCELED"})
+    async def test_canceled_removes_without_access(self):
+        txn = "test-canceled-2222"
+        b._pending_payments[txn] = {"user_id": 333, "chat_id": 444, "created_at": 0}
+        b._fake_statuses[txn] = "CANCELED"
+        b.check_platega_payment = AsyncMock(side_effect=fake_check)
 
-        # Дёргаем ветку CANCELED как в poll_pending_payments
-        info = b._pending_payments[txn]
-        status = await b.check_platega_payment(txn)
-        if status.get("status") in b.TERMINAL_PAYMENT_STATUSES:
-            b._pending_payments.pop(txn, None)
+        await self._run_one_round()
 
         self.assertNotIn(txn, b._pending_payments)
-        # Без выдачи доступа
+        # Покупка НЕ зарегистрирована, доступ не выдан.
         b.register_purchase.assert_not_called()
+        self.assertNotIn(333, b._pending_uid)
 
 
 if __name__ == "__main__":
