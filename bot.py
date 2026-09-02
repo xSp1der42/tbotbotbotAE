@@ -245,6 +245,15 @@ def register_purchase(user_id: int, amount: int, key: str, machine_id: str = "")
     conn.commit()
     conn.close()
 
+def is_machine_id_taken(machine_id: str) -> bool:
+    """Проверяет, привязан ли Machine ID уже к какой-либо покупке."""
+    conn = sqlite3.connect(DB_FILE)
+    cursor = conn.cursor()
+    cursor.execute("SELECT id FROM purchases WHERE machine_id = ? LIMIT 1", (machine_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return row is not None
+
 def update_activation(user_id: int, key: str, machine_id: str):
     """Сохраняет ключ и Machine ID для последней покупки пользователя."""
     conn = sqlite3.connect(DB_FILE)
@@ -418,10 +427,9 @@ async def process_manual(callback: types.CallbackQuery):
     """Инструкция по установке и активации."""
     manual_text = (
         "📖 <b>Инструкция по покупке и запуску AETHEON:</b>\n\n"
-        "<b>1.</b> Нажмите <b>«Купить AETHEON»</b> и оплатите счёт.\n"
-        "<b>2.</b> Нажмите <b>«Купить AETHEON»</b> и оплатите счёт. "
-        "Пока онлайн-оплата подключается — оформите покупку через службу поддержки, "
-        "и бот попросит прислать <b>«Код этого компьютера»</b> и выдаст <b>ссылку на скачивание</b> архива.\n"
+        "<b>1.</b> Нажмите <b>«Купить AETHEON»</b> в главном меню и оплатите счёт (банковская карта / СБП).\n"
+        "<b>2.</b> После оплаты бот пришлёт <b>ссылку на скачивание</b> архива и попросит прислать "
+        "<b>«Код этого компьютера»</b>.\n"
         "<b>3.</b> Распакуйте архив на вашем ПК с Windows и запустите <code>AETHEON.exe</code>.\n"
         "<b>4.</b> В окне программы скопируйте <b>«Код этого компьютера»</b> (Machine ID)\n"
         "   и отправьте его боту.\n"
@@ -586,6 +594,16 @@ async def handle_machine_id(message: types.Message):
             "Код должен состоять из <b>64 символов</b> (цифры и буквы A–F).\n"
             "Откройте AETHEON.exe, скопируйте код из поля <b>«Код этого компьютера»</b> "
             "и пришлите его сюда ещё раз.",
+            parse_mode="HTML"
+        )
+        return
+
+    # Проверяем, не привязан ли этот Machine ID уже к другой покупке
+    if is_machine_id_taken(code):
+        await message.answer(
+            "❌ Этот код компьютера уже был использован для активации другой лицензии.\n\n"
+            "Каждый код компьютера может быть привязан только к <b>одной лицензии</b>.\n"
+            "Если у вас новый ПК — обратитесь в поддержку @{0} для перевыпуска ключа.".format(SUPPORT_USERNAME),
             parse_mode="HTML"
         )
         return
