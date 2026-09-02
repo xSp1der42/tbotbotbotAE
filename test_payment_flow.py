@@ -34,6 +34,8 @@ class PaymentFlowTest(unittest.IsolatedAsyncioTestCase):
         b.bot.send_message = AsyncMock()
         # БД-запись покупки → мок (register_purchase вызывается без await).
         b.register_purchase = Mock()
+        # Запись активации (ключ+MachineID) → мок (без записи в БД).
+        b.update_activation = Mock()
         b._pending_payments.clear()
         b._pending_uid.clear()
         # Минимальный интервал, чтобы один круг отработал почти мгновенно.
@@ -82,6 +84,31 @@ class PaymentFlowTest(unittest.IsolatedAsyncioTestCase):
         # Покупка НЕ зарегистрирована, доступ не выдан.
         b.register_purchase.assert_not_called()
         self.assertNotIn(333, b._pending_uid)
+
+    async def test_missclick_code_does_not_issue_key(self):
+        """Юзер в режиме ожидания кода прислал мусор -> ключ НЕ генерируется,
+        платёж НЕ создаётся, только понятное сообщение + варианты."""
+        # Имитируем пользователя, который оплатил и ждёт код.
+        b._pending_uid.add(555)
+        # reset register_purchase для изоляции
+        b.register_purchase.reset_mock()
+        b.bot.send_message.reset_mock()
+
+        # Мок aiogram message: текст = мусор (не 64-hex)
+        msg = Mock()
+        msg.text = "привет, я случайно нажал лишнюю кнопку"
+        msg.from_user.id = 555
+        msg.answer = AsyncMock()
+
+        # Прямой вызов: handle_machine_id ждёт message.text
+        # Но message.answer вызывается как await message.answer(...)
+        await b.handle_machine_id(msg)
+
+        # Был ответ (объяснение), но НЕ выдача ключа
+        msg.answer.assert_awaited()
+        # register_purchase/update_activation НЕ вызывались -> ключ не выдан
+        b.register_purchase.assert_not_called()
+        b.update_activation.assert_not_called()
 
 
 if __name__ == "__main__":

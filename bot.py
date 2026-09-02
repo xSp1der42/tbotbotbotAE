@@ -720,12 +720,19 @@ async def handle_machine_id(message: types.Message):
 
     code = message.text.strip()
     if not is_valid_machine_id(code):
+        kb = InlineKeyboardBuilder()
+        kb.row(InlineKeyboardButton(text="↩️ Я передумал / выйти", callback_data="cancel_pending_uid"))
         await message.answer(
-            "❌ Похоже, это не «Код этого компьютера».\n\n"
-            "Код должен состоять из <b>64 символов</b> (цифры и буквы A–F).\n"
-            "Откройте AETHEON.exe, скопируйте код из поля <b>«Код этого компьютера»</b> "
-            "и пришлите его сюда ещё раз.",
-            parse_mode="HTML"
+            "❌ Похоже, вы ошиблись — это не похоже на код компьютера.\n\n"
+            "<b>Как получить «Код этого компьютера»:</b>\n"
+            "1. Скачайте и распакуйте архив AETHEON (ссылка выше).\n"
+            "2. Запустите <code>AETHEON.exe</code>.\n"
+            "3. Скопируйте код из окна <b>«Код этого компьютера»</b> (64 символа, цифры и A–F)\n"
+            "4. Пришлите его сюда — без изменений и добавлений.\n\n"
+            "Если ошиблись с шагом — нажмите кнопку ниже, чтобы выйти из ожидания кода.\n"
+            "<i>Повторного ключа бот не выдаст: на один код компьютера — одна лицензия.</i>",
+            parse_mode="HTML",
+            reply_markup=kb.as_markup()
         )
         return
 
@@ -753,6 +760,23 @@ async def handle_machine_id(message: types.Message):
         "Если что-то не получится — пишите в поддержку @{0}.".format(SUPPORT_USERNAME)
     )
     await message.answer(key_text, parse_mode="HTML")
+
+@router.callback_query(F.data == "cancel_pending_uid")
+async def cancel_pending_uid(callback: types.CallbackQuery):
+    """Пользователь решил не вводить код (передумал/ошибся). Снимаем ожидание,
+    чтобы он не застревал и не путал — ключ при этом НЕ выдавался и НЕ генерируется."""
+    user_id = callback.from_user.id
+    _pending_uid.discard(user_id)
+    await callback.answer()
+    kb = InlineKeyboardBuilder()
+    kb.row(InlineKeyboardButton(text="🔙 В главное меню", callback_data="main_menu"))
+    await callback.message.answer(
+        "👌 Хорошо, ожидание кода снято.\n\n"
+        "Когда будете готовы — вернитесь в меню и повторите оплату. "
+        "Лицензия привязывается к одному коду компьютера, так что дубликатов ключей не будет.",
+        parse_mode="HTML",
+        reply_markup=kb.as_markup()
+    )
 
 # ==================== ДОКУМЕНТАЦИЯ / О СИСТЕМЕ ====================
 
