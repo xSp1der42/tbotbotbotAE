@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import sqlite3
 import hashlib
 import hmac
@@ -8,11 +9,11 @@ import asyncio
 from datetime import datetime
 from dotenv import load_dotenv
 
-from aiohttp import web
+from aiohttp import web, ClientSession, ClientTimeout, ClientError
 
 from aiogram import Bot, Dispatcher, types, F, Router
 from aiogram.filters import CommandStart, Command
-from aiogram.types import LabeledPrice, PreCheckoutQuery, InlineKeyboardButton
+from aiogram.types import InlineKeyboardButton
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 # ==================== ЗАГРУЗКА ПЕРЕМЕННЫХ ОКРУЖЕНИЯ ====================
@@ -24,6 +25,24 @@ PRODUCT_PRICE_RUB = int(os.getenv("PRODUCT_PRICE_RUB", 1490))
 ARCHIVE_LINK = os.getenv("ARCHIVE_LINK", "https://drive.google.com/drive/folders/1CcWsOzrLT3-He6ynICoknTryGLxyScTe?usp=sharing").strip()  # прямая ссылка на скачивание архива
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "support")
 ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
+
+# ==================== PLAтега (Platega) API ====================
+# Платёжный токен Platega имеет формат "<merchant_id>:<api_key>".
+# Он разбивается на идентификатор продавца (X-MerchantId) и секретный
+# ключ (X-Secret), которые передаются в заголовках запросов к API Platega.
+PLATEGA_BASE = os.getenv("PLATEGA_BASE", "https://app.platega.io")
+_raw_pay = os.getenv("PAYMENT_TOKEN", "").strip()
+if ":" in _raw_pay:
+    PLATEGA_MERCHANT_ID, PLATEGA_SECRET = _raw_pay.split(":", 1)
+else:
+    PLATEGA_MERCHANT_ID = os.getenv("PLATEGA_MERCHANT_ID", "")
+    PLATEGA_SECRET = os.getenv("PLATEGA_SECRET", "")
+PLATEGA_PAYMENT_AVAILABLE = bool(PLATEGA_MERCHANT_ID and PLATEGA_SECRET)
+
+# Интервал опроса статусов незакрытых платежей (секунды)
+PLATEGA_POLL_INTERVAL = int(os.getenv("PLATEGA_POLL_INTERVAL", "20"))
+# Срок жизни платёжной ссылки в минутах (после этого платёж закрывается)
+PLATEGA_PAYMENT_TTL_MIN = 15
 
 # ==================== ТЕКСТЫ ПОЛИТИК И ТАРИФОВ ====================
 PRIVACY_POLICY_TEXT = (
@@ -128,7 +147,7 @@ PAYMENT_TARIFFS_TEXT = (
     "• 📦 установочный архив с программой;\n"
     "• 📖 инструкцию по установке и активации;\n"
     "• 💬 поддержку по установке и активации.\n\n"
-    "⚠️ <b>Способ оплаты:</b> банковская карта / СБП (через Telegram Payments).\n\n"
+    "⚠️ <b>Способ оплаты:</b> банковская карта / СБП (через защищённую платёжную ссылку Platega).\n\n"
     "💎 Оплата разовая, никаких тарифов и комиссий с покупателя: 1 ключ — 500 ₽ — и навсегда.\n\n"
     "Для оплаты нажмите кнопку «💎 Купить AETHEON» в главном меню.\n\n"
     "<b>Кодовое слово для согласования: «Платега тест»</b>"
@@ -183,6 +202,80 @@ def make_key(uid: str) -> str:
 def is_valid_machine_id(value: str) -> bool:
     """Проверяет, что присланный код компьютера имеет корректный формат (64 hex)."""
     return bool(MACHINE_ID_RE.match(value or ""))
+
+
+# ==================== PLAТЕГА (Platega) API — СОЗДАНИЕ И ПРОВЕРКА ПЛАТЕЖЕЙ ====================
+
+# Платежи создаются через REST API, поэтому никакие платёжные токены в Telegram
+# (BotFather -> Payments) не требуются. Достаточно merchant_id и api_key.
+
+_PLATEGA_HEADERS = None
+if PLATEGA_MERCHANT_ID and PLATEGA_SECRET:
+    _PLATEGA_HEADERS = {
+        "X-MerchantId": PLATEGA_MERCHANT_ID,
+        "X-Secret": PLATEGA_SECRET,
+        "Content-Type": "application/json",
+    }
+
+
+async def _platega_request(session: ClientSession, path: str, method: str = "GET", payload: dict | None = None):
+    """Отправляет запрос к API Platega и возвращает JSON (или None при ошибке)."""
+    url = f"{PLATEGA_BASE}{path}"
+    timeout = ClientTimeout(total=30)
+    try:
+        async with session.request(
+            method, url, json=payload, headers=_PLATEGA_HEADERS, timeout=timeout
+        ) as resp:
+            if resp.status >= 400:
+                body = await resp.text()
+                logger.warning("Platega %s %s -> HTTP %s: %s", method, path, resp.status, body)
+                return None
+            try:
+                return await resp.json()
+            except Exception:
+                return None
+    except (ClientError, asyncio.TimeoutError) as exc:
+        logger.warning("Platega запрос не удался (%s): %s", method, path, exc)
+        return None
+
+
+async def create_platega_payment(session: ClientSession, chat_id: int, user_id: int, username: str = "") -> dict | None:
+    """Создаёт платёжный платёж (ссылку) и возвращает данные платежа."""
+    # Поля description / return / failedUrl обязательны по схеме API Platega.
+    # В сценарии бота редиректы после оплаты не критичны — ведём их на бота
+    # в Telegram (или на общую страницу, если юзернейма нет).
+    fallback_return = f"https://t.me/{SUPPORT_USERNAME}"
+    payload = {
+        "paymentDetails": {
+            "amount": PRODUCT_PRICE_RUB,
+            "currency": "RUB",
+        },
+        "description": f"Лицензия AETHEON (lifetime) для Telegram user {user_id}",
+        "return": fallback_return,
+        "failedUrl": fallback_return,
+        # Метаданные обязательны для антифрод-защиты: userId и userName.
+        "metadata": {
+            "userId": str(user_id),
+            "userName": username or f"tg{user_id}",
+        },
+    }
+    data = await _platega_request(session, "/v2/transaction/process", method="POST", payload=payload)
+    if not data:
+        return None
+
+    txn_id = data.get("transactionId") or data.get("id")
+    payment_url = data.get("url") or data.get("paymentUrl") or data.get("qr")
+    return {"transaction_id": txn_id, "url": payment_url, "status": data.get("status")}
+
+
+async def check_platega_payment(session: ClientSession, transaction_id: str) -> dict | None:
+    """Запрашивает актуальный статус платежа."""
+    if not transaction_id:
+        return None
+    data = await _platega_request(session, f"/transaction/{transaction_id}", method="GET")
+    if not data:
+        return None
+    return {"status": data.get("status", "").upper()}
 
 
 # ==================== РАБОТА С БАЗОЙ ДАННЫХ ====================
@@ -370,6 +463,10 @@ def get_support_keyboard():
 # Пользователи, которые оплатили и ждут присылки Кода компьютера
 _pending_uid: set = set()
 
+# Активные платежи Platega: transaction_id -> {user_id, chat_id, created_at (unixts)}
+# Фоновая задача периодически опрашивает их статус и вручает ключ при подтверждении.
+_pending_payments: dict[str, dict] = {}
+
 # ==================== ОБРАБОТЧИКИ (HANDLERS) ====================
 
 @router.message(CommandStart())
@@ -493,11 +590,12 @@ async def process_buy(callback: types.CallbackQuery):
 
 @router.callback_query(F.data == "confirm_terms")
 async def process_confirm_terms(callback: types.CallbackQuery):
-    """Шаг 2 покупки: пользователь подтвердил ознакомление → реальная оплата или демо-режим."""
+    """Шаг 2 покупки: пользователь подтвердил ознакомление → создаём платёж Platega."""
     user_id = callback.from_user.id
+    chat_id = callback.message.chat.id
 
-    if not PAYMENT_TOKEN:
-        # Платёжный токен ещё не получен. Оформление покупки идёт через службу поддержки
+    if not PLATEGA_PAYMENT_AVAILABLE:
+        # Платёжные ключи Platega ещё не заданы. Оформление покупки идёт через службу поддержки
         # (ключ выдаётся после подтверждения оплаты вручную).
         _pending_uid.add(user_id)
         demo_text = (
@@ -519,31 +617,63 @@ async def process_confirm_terms(callback: types.CallbackQuery):
 
     await callback.message.delete()
 
-    # Расчет цены в копейках для Telegram Payments (1 рубль = 100 копеек)
-    prices = [LabeledPrice(label="Лицензия AETHEON (Lifetime)", amount=PRODUCT_PRICE_RUB * 100)]
-
-    await callback.message.answer_invoice(
-        title="ПО AETHEON — hh.ru Auto-Bot",
-        description="Бессрочная лицензия + Архив с приложением + Ключ активации + Инструкция.",
-        provider_token=PAYMENT_TOKEN,
-        currency="RUB",
-        prices=prices,
-        payload="aetheon_lifetime_license",
-        start_parameter="aetheon_buy"
+    # Создаём платёж через Platega REST API
+    await callback.message.answer(
+        "🛒 <b>Создание платёжной ссылки...</b>\n"
+        "Подождите, пожалуйста, несколько секунд.",
+        parse_mode="HTML"
     )
+    create_error = None
+    async with ClientSession() as session:
+        payment = await create_platega_payment(
+            session, chat_id, user_id,
+            username=(callback.from_user.username or ""),
+        )
+
+    if not payment or not payment.get("transaction_id") or not payment.get("url"):
+        create_error = True
+
+    if create_error:
+        await callback.message.answer(
+            "⚠️ <b>Не удалось создать платёж. Попробуйте ещё раз через минуту.</b>\n\n"
+            f"Если проблема повторяется — напишите в поддержку @{SUPPORT_USERNAME}.",
+            parse_mode="HTML"
+        )
+        await callback.answer()
+        return
+
+    transaction_id = payment["transaction_id"]
+    payment_url = payment["url"]
+
+    # Запоминаем платёж для фонового опроса статуса
+    created_at = int(time.time())
+    _pending_payments[transaction_id] = {
+        "user_id": user_id,
+        "chat_id": chat_id,
+        "created_at": created_at,
+    }
+
+    payment_text = (
+        "💳 <b>Оплата лицензии AETHEON</b>\n\n"
+        "ℹ️ Нажмите кнопку <b>«💳 Оплатить»</b> — откроется защищённая платёжная форма.\n"
+        f"💰 <b>Сумма:</b> <code>{PRODUCT_PRICE_RUB} RUB</code> (разовый платёж, без подписок).\n\n"
+        "После успешной оплаты бот <b>автоматически</b> выдаст вам ссылку на скачивание "
+        "архива и запросит <b>«Код этого компьютера»</b> для генерации ключа активации.\n\n"
+        "Ссылка действительна в течение нескольких минут. После оплаты возвращайтесь сюда."
+    )
+
+    keyboard = InlineKeyboardBuilder()
+    keyboard.row(InlineKeyboardButton(text="💳 Оплатить", url=payment_url))
+    keyboard.row(InlineKeyboardButton(text="🔙 В главное меню", callback_data="main_menu"))
+    await callback.message.answer(payment_text, parse_mode="HTML", reply_markup=keyboard.as_markup())
     await callback.answer()
 
-@router.pre_checkout_query()
-async def process_pre_checkout(pre_checkout_query: PreCheckoutQuery):
-    """Подтверждение готовности принять платеж."""
-    await bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
-
-@router.message(F.successful_payment)
-async def process_successful_payment(message: types.Message):
-    """Обработка успешной оплаты: отправка архива и запрос кода компьютера."""
+async def issue_paid_access(chat_id: int, user_id: int):
+    """Выдаёт оплатившему пользователю ссылку на архив и переводит в режим
+    ожидания «Кода этого компьютера» (ключ генерируется после получения кода)."""
     # Регистрируем покупку (ключ сгенерируем после получения Machine ID)
     register_purchase(
-        user_id=message.from_user.id,
+        user_id=user_id,
         amount=PRODUCT_PRICE_RUB,
         key=""
     )
@@ -555,7 +685,7 @@ async def process_successful_payment(message: types.Message):
         "После этого пришлите мне <b>«Код этого компьютера»</b> из окна программы — "
         "и я выдам вам персональный ключ активации."
     )
-    await message.answer(success_text, parse_mode="HTML")
+    await bot.send_message(chat_id, success_text, parse_mode="HTML")
 
     # Отправка ссылки на скачивание архива
     if ARCHIVE_LINK:
@@ -567,10 +697,11 @@ async def process_successful_payment(message: types.Message):
             "3. Скопируйте <b>«Код этого компьютера»</b> и пришлите его мне, "
             "чтобы получить ключ активации."
         )
-        await message.answer(download_text, parse_mode="HTML")
+        await bot.send_message(chat_id, download_text, parse_mode="HTML")
     else:
-        logger.warning(f"ARCHIVE_LINK не задан в .env!")
-        await message.answer(
+        logger.warning("ARCHIVE_LINK не задан в .env!")
+        await bot.send_message(
+            chat_id,
             f"⚠️ <b>Ссылка на скачивание подготавливается на сервере.</b>\n\n"
             f"Мы уже получили вашу оплату. Напишите в поддержку (@{SUPPORT_USERNAME}) — "
             f"вам оперативно передадут ссылку на архив.",
@@ -578,7 +709,7 @@ async def process_successful_payment(message: types.Message):
         )
 
     # После оплаты переводим пользователя в режим ожидания кода компьютера
-    _pending_uid.add(message.from_user.id)
+    _pending_uid.add(user_id)
 
 @router.message(F.text)
 async def handle_machine_id(message: types.Message):
@@ -628,9 +759,10 @@ async def handle_machine_id(message: types.Message):
 def build_system_docs_text():
     """Развёрнутая официальная документация системы — для платёжной системы и пользователей."""
     payment_state = (
-        "✅ активна (реальная оплата через Telegram Payments)" if PAYMENT_TOKEN
-        else "⏳ ожидает подключения: платёжный токен (PAYMENT_TOKEN) в обработке, "
-             "сейчас оформление покупки проходит через службу поддержки"
+        "✅ активна (реальная оплата через Platega: ссылка на защищённую платёжную "
+        "форму, карта/СБП)" if PLATEGA_PAYMENT_AVAILABLE
+        else "⏳ ожидает настройки: ключи Platega (PAYMENT_TOKEN = merchant_id:api_key) "
+             "в обработке, сейчас оформление покупки проходит через службу поддержки"
     )
     parts = [
         "📄 <b>AETHEON — официальная документация продукта и системы продаж</b>\n",
@@ -662,7 +794,7 @@ def build_system_docs_text():
         "💳 <b>4. Порядок оплаты и доставки:</b>\n"
         "{state}.\n"
         "• Пользователь жмёт «Купить AETHEON» → подтверждает ознакомление с правилами → "
-        "оплачивает счёт Telegram Payments.\n"
+        "оплачивает по защищённой платёжной ссылке Platega (карта / СБП).\n"
         "• После оплаты бот выдаёт ссылку на скачивание и просит прислать код компьютера.\n"
         "• По коду компьютера бот рассчитывает и отправляет ключ активации.\n"
         "• <b>Стоимость:</b> <code>{price} RUB</code> — разовая, 1 ключ активации навсегда на один ПК. "
@@ -832,6 +964,57 @@ async def cmd_user(message: types.Message):
 
 # ==================== ЗАПУСК БОТА ====================
 
+TERMINAL_PAYMENT_STATUSES = {"CONFIRMED", "CANCELED", "CHARGEBACKED"}
+
+
+async def poll_pending_payments(session: ClientSession, stop_event: asyncio.Event):
+    """Фоновая задача: периодически опрашивает активные платежи Platega.
+    При подтверждении — выдаёт доступ и ключ; при отмене/истечении — убирает платёж."""
+    ttl_seconds = PLATEGA_PAYMENT_TTL_MIN * 60
+    logger.info("Опрос платежей Platega запущен (интервал %s с)", PLATEGA_POLL_INTERVAL)
+
+    while not stop_event.is_set():
+        due = list(_pending_payments.keys())
+        if due:
+            for txn_id in list(due):
+                info = _pending_payments.get(txn_id)
+                if not info:
+                    continue
+                status = await check_platega_payment(session, txn_id)
+                if status is None:
+                    # Не смогли проверить — оставляем платёж до следующего круга
+                    continue
+
+                if status.get("status") == "CONFIRMED":
+                    await issue_paid_access(info["chat_id"], info["user_id"])
+                    _pending_payments.pop(txn_id, None)
+                    logger.info("Платёж %s подтверждён (user %s)", txn_id, info["user_id"])
+                elif status.get("status") in TERMINAL_PAYMENT_STATUSES:
+                    # Отменён/спор — убираем платёж, пользователь не получил доступ
+                    if status.get("status") == "CANCELED":
+                        try:
+                            await bot.send_message(
+                                info["chat_id"],
+                                "❌ Платёж был отменён или истёк.\n\n"
+                                "Вы можете вернуться в меню и попробовать оплатить снова: "
+                                "нажмите <b>«💎 Купить AETHEON»</b>.",
+                                parse_mode="HTML"
+                            )
+                        except Exception:
+                            pass
+                    _pending_payments.pop(txn_id, None)
+                    logger.info("Платёж %s закрыт (%s)", txn_id, status.get("status"))
+                elif info.get("created_at") and (int(time.time()) - info["created_at"]) > ttl_seconds:
+                    # Превышен TTL ссылки — закрываем, не дожидаясь ответа Platega
+                    _pending_payments.pop(txn_id, None)
+                    logger.info("Платёж %s убран по TTL", txn_id)
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=PLATEGA_POLL_INTERVAL)
+        except asyncio.TimeoutError:
+            continue
+
+
 async def main():
     # Создаем базу данных при запуске, если она отсутствует
     init_db()
@@ -859,8 +1042,18 @@ async def main():
     await site.start()
     logger.info("HTTP healthcheck сервер запущен на порту %s", port)
 
+    # Фоновая задача опроса платежей Platega
+    stop_event = asyncio.Event()
+    poll_task = asyncio.create_task(poll_pending_payments(stop_event))
+
     logger.info("Бот AETHEON успешно запущен и готов к работе.")
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        # Останавливаем фоновую задачу опроса платежей
+        stop_event.set()
+        if not poll_task.done():
+            poll_task.cancel()
 
 if __name__ == "__main__":
     try:
