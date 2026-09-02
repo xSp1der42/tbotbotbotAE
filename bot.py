@@ -1042,18 +1042,19 @@ async def main():
     await site.start()
     logger.info("HTTP healthcheck сервер запущен на порту %s", port)
 
-    # Фоновая задача опроса платежей Platega
+    # Фоновая задача опроса платежей Platega (общая aiohttp-сессия)
     stop_event = asyncio.Event()
-    poll_task = asyncio.create_task(poll_pending_payments(stop_event))
-
-    logger.info("Бот AETHEON успешно запущен и готов к работе.")
-    try:
-        await dp.start_polling(bot)
-    finally:
-        # Останавливаем фоновую задачу опроса платежей
-        stop_event.set()
-        if not poll_task.done():
-            poll_task.cancel()
+    async with ClientSession() as session:
+        poll_task = asyncio.create_task(poll_pending_payments(session, stop_event))
+        logger.info("Бот AETHEON успешно запущен и готов к работе.")
+        try:
+            await dp.start_polling(bot)
+        finally:
+            # Останавливаем фоновую задачу опроса платежей
+            stop_event.set()
+            if not poll_task.done():
+                poll_task.cancel()
+                await poll_task
 
 if __name__ == "__main__":
     try:
