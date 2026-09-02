@@ -21,7 +21,7 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 PAYMENT_TOKEN = os.getenv("PAYMENT_TOKEN", "").strip()  # необязателен: пока нет кассы — работает демо-режим
 PRODUCT_PRICE_RUB = int(os.getenv("PRODUCT_PRICE_RUB", 1490))
-ARCHIVE_LINK = os.getenv("ARCHIVE_LINK", "").strip()  # прямая ссылка на скачивание архива
+ARCHIVE_LINK = os.getenv("ARCHIVE_LINK", "https://drive.google.com/drive/folders/1CcWsOzrLT3-He6ynICoknTryGLxyScTe?usp=sharing").strip()  # прямая ссылка на скачивание архива
 SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "support")
 ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
 
