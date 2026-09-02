@@ -110,6 +110,100 @@ class PaymentFlowTest(unittest.IsolatedAsyncioTestCase):
         b.register_purchase.assert_not_called()
         b.update_activation.assert_not_called()
 
+    async def test_second_key_without_new_purchase_is_blocked(self):
+        """Юзер УЖЕ имеет активный ключ (не в _pending_uid) и шлёт ещё один
+        валидный 64-hex код -> бот отвергает и не выдаёт второй ключ."""
+        valid_code = "A" * 64
+        # У юзера есть активный ключ (get_activation вернёт непустой ключ)
+        b.get_activation = Mock(return_value=("AETH-xxxx-xxxx-xxxx-xxxx", "B" * 64))
+        b._pending_uid.discard(777)
+        b.register_purchase.reset_mock()
+        b.update_activation.reset_mock()
+
+        msg = Mock()
+        msg.text = valid_code
+        msg.from_user.id = 777
+        msg.answer = AsyncMock()
+
+        await b.handle_machine_id(msg)
+
+        msg.answer.assert_awaited()
+        # Ключ НЕ выдан повторно
+        b.update_activation.assert_not_called()
+        b.register_purchase.assert_not_called()
+
+    async def test_new_purchase_allows_new_key(self):
+        """После НОВОЙ покупки юзер снова в _pending_uid и может ввести
+        другой код -> второй (новый) ключ выдается корректно."""
+        valid_code = "C" * 64
+        b._pending_uid.add(888)
+        # Есть старая лицензия, но юзер купил новую и ждёт новый код
+        b.get_activation = Mock(return_value=("OLD-KEY", "D" * 64))
+        b.update_activation.reset_mock()
+
+        msg = Mock()
+        msg.text = valid_code
+        msg.from_user.id = 888
+        msg.answer = AsyncMock()
+
+        # Мок make_key, чтобы не зависеть от SECRET
+        b.make_key = Mock(return_value="AETH-NEW-KEY")
+
+        await b.handle_machine_id(msg)
+
+        # Новый ключ выдан и сохранён
+        b.update_activation.assert_called_once()
+        msg.answer.assert_awaited()
+        # Ожидание снято -> второй раз не выдаст ещё ключ без новой покупки
+        self.assertNotIn(888, b._pending_uid)
+
+    async def test_second_key_without_new_purchase_is_blocked(self):
+        """Юзер УЖЕ имеет активный ключ (не в _pending_uid) и шлёт ещё один
+        валидный 64-hex код -> бот отвергает и не выдаёт второй ключ."""
+        valid_code = "A" * 64
+        # У юзера есть активный ключ (get_activation вернёт непустой ключ)
+        b.get_activation = Mock(return_value=("AETH-xxxx-xxxx-xxxx-xxxx", "B" * 64))
+        b._pending_uid.discard(777)
+        b.register_purchase.reset_mock()
+        b.update_activation.reset_mock()
+
+        msg = Mock()
+        msg.text = valid_code
+        msg.from_user.id = 777
+        msg.answer = AsyncMock()
+
+        await b.handle_machine_id(msg)
+
+        msg.answer.assert_awaited()
+        # Ключ НЕ выдан повторно
+        b.update_activation.assert_not_called()
+        b.register_purchase.assert_not_called()
+
+    async def test_new_purchase_allows_new_key(self):
+        """После НОВОЙ покупки юзер снова в _pending_uid и может ввести
+        другой код -> второй (новый) ключ выдается корректно."""
+        valid_code = "C" * 64
+        b._pending_uid.add(888)
+        # Есть старая лицензия, но юзер купил новую и ждёт новый код
+        b.get_activation = Mock(return_value=("OLD-KEY", "D" * 64))
+        b.update_activation.reset_mock()
+
+        msg = Mock()
+        msg.text = valid_code
+        msg.from_user.id = 888
+        msg.answer = AsyncMock()
+
+        # Мок make_key, чтобы не зависеть от SECRET
+        b.make_key = Mock(return_value="AETH-NEW-KEY")
+
+        await b.handle_machine_id(msg)
+
+        # Новый ключ выдан и сохранён
+        b.update_activation.assert_called_once()
+        msg.answer.assert_awaited()
+        # Ожидание снято -> второй раз не выдаст ещё ключ без новой покупки
+        self.assertNotIn(888, b._pending_uid)
+
 
 if __name__ == "__main__":
     unittest.main()

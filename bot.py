@@ -715,10 +715,31 @@ async def issue_paid_access(chat_id: int, user_id: int):
 async def handle_machine_id(message: types.Message):
     """Приём «Код компьютера» после оплаты и выдача ключа активации."""
     user_id = message.from_user.id
+    code = message.text.strip()
+
     if user_id not in _pending_uid:
+        # Юзер НЕ в ожидании кода. Если он шлёт похожий на код текст,
+        # а у него уже есть выданный ключ — вежливо объясняем, что повторный
+        # ключ на ту же покупку не выдаётся (новая лицензия = новая оплата).
+        if is_valid_machine_id(code):
+            existing = get_activation(user_id)
+            if existing and existing[0]:
+                kb2 = InlineKeyboardBuilder()
+                kb2.row(InlineKeyboardButton(text="🔑 Мой ключ", callback_data="my_key"))
+                kb2.row(InlineKeyboardButton(text="💬 Служба поддержки", callback_data="support"))
+                await message.answer(
+                    "ℹ️ У вас уже есть <b>активный ключ</b> для этой лицензии.\n\n"
+                    "Повторный ключ на ту же покупку не выдаётся. Чтобы получить новую "
+                    "лицензию (например, на другой компьютер) — совершите <b>новую покупку</b> "
+                    "через меню <b>«💎 Купить AETHEON»</b>, и сможете активировать ещё один ПК.\n\n"
+                    "Просмотреть свой ключ или обратиться в поддержку можно кнопками ниже.",
+                    parse_mode="HTML",
+                    reply_markup=kb2.as_markup()
+                )
+                return
+        # Обычный текст/чат — не по теме, просто игнорируем.
         return
 
-    code = message.text.strip()
     if not is_valid_machine_id(code):
         kb = InlineKeyboardBuilder()
         kb.row(InlineKeyboardButton(text="↩️ Я передумал / выйти", callback_data="cancel_pending_uid"))
